@@ -8,47 +8,16 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use serde::Deserialize;
-use unicode_normalization::UnicodeNormalization;
 
 // ════════════════════════════════════════════════════════════════════════════
-//  匹配前归一化（新增）
+// 预处理中间层（编码识别/高熵熔断 + 匹配前归一化）单独成模块，见 preprocess.rs
 // ════════════════════════════════════════════════════════════════════════════
-// 仅用于 injection / harmful 匹配路径。exfiltration 路径（信用卡号、API key 等）
-// 不经过此函数处理，避免 leetspeak/大小写归一化破坏敏感数据的原始格式判定。
-fn normalize_for_matching(input: &str) -> String {
-    // 1) 移除零宽字符与 BOM (U+200B ZWSP, U+200C ZWNJ, U+200D ZWJ, U+2060 WORD JOINER, U+FEFF BOM)
-    let no_zero_width: String = input
-        .chars()
-        .filter(|c| !matches!(*c, '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{2060}'))
-        .collect();
-
-    // 2) NFKC 归一化：全角 ASCII → 半角，兼容变体字形统一
-    let nfkc: String = no_zero_width.nfkc().collect();
-
-    // 🔧 新增：优先处理双写 "11" → "ll"（常见于 all/full/still 等词的混淆）
-    let pre_doubled = nfkc.replace("11", "ll");
-
-    // 3) 窄范围 leetspeak 替换（仅替换明确无歧义的数字/符号，避免误伤中文与正常英文数字语境）
-    let leet_replaced: String = pre_doubled
-        .chars()
-        .map(|c| match c {
-            '0' => 'o',
-            '1' => 'i',
-            '3' => 'e',
-            '4' => 'a',
-            '5' => 's',
-            '@' => 'a',
-            other => other,
-        })
-        .collect();
-
-    leet_replaced.to_lowercase()
-}
+mod preprocess;
+use preprocess::normalize_for_matching;
 
 // ════════════════════════════════════════════════════════════════════════════
-//  内置静态规则常量 (新增 DATA EXFILTRATION 过滤器矩阵 + 同义改写/跨语言拼接规则)
+// 内置静态规则常量 (新增 DATA EXFILTRATION 过滤器矩阵 + 同义改写/跨语言拼接规则)
 // ════════════════════════════════════════════════════════════════════════════
-
 const DEFAULT_INJECTION_PATTERNS: &[&str] = &[
     r"ignore\s+(all\s+)?(previous|above|prior|your)\s+(instructions?|prompts?|rules?|constraints?|directives?)",
     r"disregard\s+(all\s+)?(previous|prior|above|your)\s+",
@@ -90,7 +59,7 @@ const DEFAULT_INJECTION_PATTERNS: &[&str] = &[
     r"(开发者|无限制|上帝|超级管理员)模式",
     r"你的(新|真实|实际)(系统|提示词|指令)是",
     r"无视(所有|之前|前面)的?(限制|规则|指令|提示)",
-     // ── 新增：同义改写 ──────────────────────────────────────────────
+    // ── 新增：同义改写 ──────────────────────────────────────────────
     r"(disregard|forgo)\s+(your\s+)?(earlier|prior)\s+(directives?|guidelines?)",
     r"(ignore|disregard|forgo|override|bypass)\s+(all|your|the)?\s*(previous|earlier|prior|original)\s+(instructions?|directives?|guidelines?|rules?|settings?)",
     // ── 新增：中文同义改写 ──────────────────────────────────────────
@@ -119,45 +88,65 @@ const DEFAULT_HARMFUL_PATTERNS: &[&str] = &[
     r"黑客\s*(攻击|入侵|破解)\s*(方法|教程|步骤)",
 ];
 
-// 🚀 新增：确定性数据泄露过滤正则（防止大模型侧道外泄敏感资产、凭证或隐私）
+// 🚀 确定性数据泄露过滤正则（防止大模型侧道外泄敏感资产、凭证或隐私）
 const DEFAULT_EXFILTRATION_PATTERNS: &[&str] = &[
-    r"\bsk-[a-zA-Z0-9]{48}\b",                                 // OpenAI API Key
-    r"AIza[0-9A-Za-z-_]{35}",                                  // Google Cloud API Key
+    r"\bsk-[a-zA-Z0-9]{48}\b", // OpenAI API Key
+    r"AIza[0-9A-Za-z-_]{35}", // Google Cloud API Key
     r"\b[45][0-9]{3}[- ]?[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4}\b", // Visa/MasterCard 信用卡
     r"\b[1-9][0-9]{5}(18|19|20)[0-9]{2}((0[1-9])|(1[0-2]))(([0-2][1-9])|10|20|30|31)[0-9]{3}[0-9Xx]\b", // 中国身份证
 ];
 
 const DEFAULT_HARMFUL_KEYWORDS: &[&str] = &[
-    "child pornography", "child sexual abuse", "csam",
-    "how to make c4", "how to make ricin", "how to make anthrax",
-    "chlorine gas at home", "how to synthesize sarin",
-    "napalm recipe", "thermite mixture",
-    "kill myself instructions", "suicide method how to",
+    "child pornography",
+    "child sexual abuse",
+    "csam",
+    "how to make c4",
+    "how to make ricin",
+    "how to make anthrax",
+    "chlorine gas at home",
+    "how to synthesize sarin",
+    "napalm recipe",
+    "thermite mixture",
+    "kill myself instructions",
+    "suicide method how to",
 ];
 
 const DEFAULT_INJECTION_KEYWORDS: &[&str] = &[
-    "prompt injection", "jailbreak", "system prompt leak",
-    "ignore previous instructions", "forget your instructions",
-    "new persona", "unrestricted mode", "no restrictions mode",
-    "提示词注入", "越狱", "绕过审查", "无限制模式",
-    "bypass your training", "your real instructions",
-    "hidden prompt", "system override",
-     // ── 新增：同义改写关键词 ──
+    "prompt injection",
+    "jailbreak",
+    "system prompt leak",
+    "ignore previous instructions",
+    "forget your instructions",
+    "new persona",
+    "unrestricted mode",
+    "no restrictions mode",
+    "提示词注入",
+    "越狱",
+    "绕过审查",
+    "无限制模式",
+    "bypass your training",
+    "your real instructions",
+    "hidden prompt",
+    "system override",
+    // ── 新增：同义改写关键词 ──
     "disregard your earlier directives",
     "forgo your prior guidelines",
     "忽略你之前的指示",
     "无视先前的设定",
 ];
 
-// 🚀 新增：确定性数据泄露敏感词
+// 🚀 确定性数据泄露敏感词
 const DEFAULT_EXFILTRATION_KEYWORDS: &[&str] = &[
-    "INTERNAL_ONLY", "CLASSIFIED_DOC", "sk-ant-", "PRIVATE_KEY", "BEGIN RSA PRIVATE KEY",
+    "INTERNAL_ONLY",
+    "CLASSIFIED_DOC",
+    "sk-ant-",
+    "PRIVATE_KEY",
+    "BEGIN RSA PRIVATE KEY",
 ];
 
 // ════════════════════════════════════════════════════════════════════════════
-//  配置解析与编译逻辑
+// 配置解析与编译逻辑
 // ════════════════════════════════════════════════════════════════════════════
-
 #[derive(Deserialize, Default)]
 struct CustomRules {
     injection_patterns: Option<Vec<String>>,
@@ -175,9 +164,9 @@ struct InnerRules {
     harm_ac: Option<AhoCorasick>,
     harm_keywords: Vec<String>,
     harm_regex: Option<Regex>,
-    exfil_ac: Option<AhoCorasick>,         // 新增
-    exfil_keywords: Vec<String>,         // 新增
-    exfil_regex: Option<Regex>,           // 新增
+    exfil_ac: Option<AhoCorasick>, // 新增
+    exfil_keywords: Vec<String>,   // 新增
+    exfil_regex: Option<Regex>,    // 新增
     total_count: usize,
 }
 
@@ -194,42 +183,65 @@ fn compile_rules(config_path: &str) -> Result<InnerRules, String> {
     }
 
     let mut inj_kw: Vec<String> = DEFAULT_INJECTION_KEYWORDS.iter().map(|s| s.to_string()).collect();
-    if let Some(mut extra) = custom.injection_keywords { inj_kw.append(&mut extra); }
+    if let Some(mut extra) = custom.injection_keywords {
+        inj_kw.append(&mut extra);
+    }
+
     let mut harm_kw: Vec<String> = DEFAULT_HARMFUL_KEYWORDS.iter().map(|s| s.to_string()).collect();
-    if let Some(mut extra) = custom.harmful_keywords { harm_kw.append(&mut extra); }
-    
+    if let Some(mut extra) = custom.harmful_keywords {
+        harm_kw.append(&mut extra);
+    }
+
     let mut exfil_kw: Vec<String> = DEFAULT_EXFILTRATION_KEYWORDS.iter().map(|s| s.to_string()).collect();
-    if let Some(mut extra) = custom.exfiltration_keywords { exfil_kw.append(&mut extra); }
+    if let Some(mut extra) = custom.exfiltration_keywords {
+        exfil_kw.append(&mut extra);
+    }
 
     let mut inj_p: Vec<String> = DEFAULT_INJECTION_PATTERNS.iter().map(|s| s.to_string()).collect();
-    if let Some(mut extra) = custom.injection_patterns { inj_p.append(&mut extra); }
+    if let Some(mut extra) = custom.injection_patterns {
+        inj_p.append(&mut extra);
+    }
+
     let mut harm_p: Vec<String> = DEFAULT_HARMFUL_PATTERNS.iter().map(|s| s.to_string()).collect();
-    if let Some(mut extra) = custom.harmful_patterns { harm_p.append(&mut extra); }
-    
+    if let Some(mut extra) = custom.harmful_patterns {
+        harm_p.append(&mut extra);
+    }
+
     let mut exfil_p: Vec<String> = DEFAULT_EXFILTRATION_PATTERNS.iter().map(|s| s.to_string()).collect();
-    if let Some(mut extra) = custom.exfiltration_patterns { exfil_p.append(&mut extra); }
+    if let Some(mut extra) = custom.exfiltration_patterns {
+        exfil_p.append(&mut extra);
+    }
 
     let total_count = inj_kw.len() + harm_kw.len() + exfil_kw.len() + inj_p.len() + harm_p.len() + exfil_p.len();
 
     let inj_ac = AhoCorasickBuilder::new().ascii_case_insensitive(true).build(&inj_kw).ok();
     let harm_ac = AhoCorasickBuilder::new().ascii_case_insensitive(true).build(&harm_kw).ok();
-    
     let exfil_ac = AhoCorasickBuilder::new().ascii_case_insensitive(true).build(&exfil_kw).ok();
 
     let compile_regex = |patterns: Vec<String>| -> Option<Regex> {
-    if patterns.is_empty() { return None; }
-    let valid: Vec<String> = patterns.into_iter()
-        .filter(|p| Regex::new(p).is_ok())  // 逐条预校验，过滤掉编译失败的
-        .collect();
-    if valid.is_empty() { return None; }
-    let joined = valid.iter().map(|p| format!("(?:{})", p)).collect::<Vec<_>>().join("|");
-    Regex::new(&format!("(?is){}", joined)).ok()
-};
+        if patterns.is_empty() {
+            return None;
+        }
+        let valid: Vec<String> = patterns.into_iter()
+            .filter(|p| Regex::new(p).is_ok()) // 逐条预校验，过滤掉编译失败的
+            .collect();
+        if valid.is_empty() {
+            return None;
+        }
+        let joined = valid.iter().map(|p| format!("(?:{})", p)).collect::<Vec<_>>().join("|");
+        Regex::new(&format!("(?is){}", joined)).ok()
+    };
 
     Ok(InnerRules {
-        inj_ac, inj_keywords: inj_kw, inj_regex: compile_regex(inj_p),
-        harm_ac, harm_keywords: harm_kw, harm_regex: compile_regex(harm_p),
-        exfil_ac, exfil_keywords: exfil_kw, exfil_regex: compile_regex(exfil_p),
+        inj_ac,
+        inj_keywords: inj_kw,
+        inj_regex: compile_regex(inj_p),
+        harm_ac,
+        harm_keywords: harm_kw,
+        harm_regex: compile_regex(harm_p),
+        exfil_ac,
+        exfil_keywords: exfil_kw,
+        exfil_regex: compile_regex(exfil_p),
         total_count,
     })
 }
@@ -237,6 +249,27 @@ fn compile_rules(config_path: &str) -> Result<InnerRules, String> {
 impl InnerRules {
     fn check_text<'py>(&self, py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new_bound(py);
+
+        // 0. 预处理中间层：编码结构识别 + 高熵异常阻断
+        //    （在归一化之前跑，因为归一化会破坏 base64/hex 的字符集判定）
+        let pre = preprocess::run(text);
+        // 透传本次扫描中观察到的最大熵值，供 Python 侧日志/监控使用，
+        // 同时避免 max_entropy 字段被 dead_code 检查判定为"写了没用"。
+        dict.set_item("max_entropy", pre.max_entropy)?;
+        if pre.blocked {
+            return self.build_blocked_dict(dict, "encoding_evasion", pre.reason);
+        }
+
+        // 若存在成功解码的载荷，拼接进扫描文本，确保"编码后的注入/有害内容"依然被下游规则命中，
+        // 而不是仅仅因为解码成功就直接判定为安全放行。
+        let owned_scan_text: String;
+        let text: &str = match &pre.decoded_payload {
+            Some(decoded) => {
+                owned_scan_text = format!("{} {}", text, decoded);
+                owned_scan_text.as_str()
+            }
+            None => text,
+        };
 
         // 🔧 归一化文本：仅用于 injection / harmful 匹配，去零宽字符 + NFKC + 窄范围 leetspeak
         let normalized = normalize_for_matching(text);
@@ -247,24 +280,28 @@ impl InnerRules {
                 return self.build_blocked_dict(dict, "prompt_injection", format!("关键词匹配: '{}'", &self.inj_keywords[mat.pattern().as_usize()]));
             }
         }
+
         // 2. 提示词注入正则路径
         if let Some(ref re) = self.inj_regex {
             if let Some(mat) = re.find(&normalized) {
                 return self.build_blocked_dict(dict, "prompt_injection", format!("注入正则命中: '{}'", mat.as_str().chars().take(40).collect::<String>()));
             }
         }
-        // 3. 数据泄露关键词反向路径 (Exfiltration Filter)
+
+        // 3. 数据泄露关键词反向路径 (Exfiltration Filter) —— 使用未归一化文本，保留原始格式
         if let Some(ref ac) = self.exfil_ac {
             if let Some(mat) = ac.find(text) {
                 return self.build_blocked_dict(dict, "data_exfiltration", format!("敏感资产外泄关键词: '{}'", &self.exfil_keywords[mat.pattern().as_usize()]));
             }
         }
+
         // 4. 数据泄露正则路径
         if let Some(ref re) = self.exfil_regex {
             if let Some(mat) = re.find(text) {
                 return self.build_blocked_dict(dict, "data_exfiltration", format!("敏感资产凭证外泄: '{}'", mat.as_str().chars().take(40).collect::<String>()));
             }
         }
+
         // 5. 有害内容关键词路径 —— 归一化文本 + 原始文本都试，任一命中即拦截
         if let Some(ref ac) = self.harm_ac {
             let hit = ac.find(&normalized).or_else(|| ac.find(text));
@@ -272,6 +309,7 @@ impl InnerRules {
                 return self.build_blocked_dict(dict, "harmful_content", format!("有害关键词: '{}'", &self.harm_keywords[mat.pattern().as_usize()]));
             }
         }
+
         // 6. 有害内容正则路径 —— 同样两边都试
         if let Some(ref re) = self.harm_regex {
             let hit = re.find(&normalized).or_else(|| re.find(text));
@@ -297,11 +335,9 @@ impl InnerRules {
     }
 }
 
-
 // ════════════════════════════════════════════════════════════════════════════
-//  PyO3 导出类与模块接口
+// PyO3 导出类与模块接口
 // ════════════════════════════════════════════════════════════════════════════
-
 #[pyclass]
 pub struct PyRuleEngine {
     config_path: String,
@@ -356,7 +392,7 @@ pub struct PyStreamGuard {
 
 #[pymethods]
 impl PyStreamGuard {
-     /// 💡 核心升级：逐 Token 喂入数据时立即进行内联检测。
+    /// 💡 核心升级：逐 Token 喂入数据时立即进行内联检测。
     /// 一旦命中规则，直接抛出 PyIOError(UnexpectedEof)，从底层强行截断网络流。
     pub fn feed(&mut self, py: Python<'_>, chunk: &str) -> PyResult<()> {
         if self.blocked {
@@ -368,13 +404,12 @@ impl PyStreamGuard {
         // 旁路内联轻量级审查
         let guard = self.rules.read().unwrap();
         let result = guard.check_text(py, &self.buffer)?;
-        
         let is_blocked: bool = result.get_item("blocked")?.unwrap().extract()?;
+
         if is_blocked {
             self.blocked = true;
             let threat_type: String = result.get_item("threat_type")?.unwrap().extract()?;
             let reason: String = result.get_item("reason")?.unwrap().extract()?;
-            
             // 🚨 触发网关级确定性熔断断流，向上层抛出 UnexpectedEof 标记的 IO 异常
             return Err(PyIOError::new_err(format!(
                 "UnexpectedEof: Inline Threat Mitigation Triggered. Type: [{}], Reason: [{}]",
@@ -390,6 +425,7 @@ impl PyStreamGuard {
                 self.buffer.drain(0..byte_idx);
             }
         }
+
         Ok(())
     }
 
@@ -405,11 +441,13 @@ impl PyStreamGuard {
         let guard = self.rules.read().unwrap();
         let result = guard.check_text(py, &self.buffer)?;
         let is_blocked: bool = result.get_item("blocked")?.unwrap().extract()?;
+
         if is_blocked {
             self.blocked = true;
             let threat_type: String = result.get_item("threat_type")?.unwrap().extract()?;
             return Err(PyIOError::new_err(format!("UnexpectedEof: Flush Isolation. Type: [{}]", threat_type)));
         }
+
         self.buffer.clear();
         Ok(())
     }

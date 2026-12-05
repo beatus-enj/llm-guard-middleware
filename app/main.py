@@ -24,6 +24,7 @@ from app.detector import ContentDetector
 from app.metrics import get_metrics
 from app.alerting import AsyncAlertManager
 from app.hot_reload import try_watchdog_watcher
+from weakref import WeakKeyDictionary
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,6 +40,8 @@ alerter     = AsyncAlertManager(settings)   # Step 4: 原 AlertManager(settings)
 _watcher    = None
 _main_loop = None  # 🟢 修复 Bug：用于暂存主事件循环的引用的全局变量
 _start_time = time.time()
+_infer_sems: "WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = WeakKeyDictionary()
+INFER_CONCURRENCY = getattr(settings, "INFER_CONCURRENCY", 16)  # 若已有常量/配置可保留原值
 
 
 # ── Step 3: 热更新回调（watchdog线程 → asyncio事件循环桥接）─────────────────
@@ -68,9 +71,10 @@ async def lifespan(app: FastAPI):
       - yield 前：启动告警 Task、文件监控
       - yield 后：cancel Task、stop watcher（资源确保释放）
     """
-    global _watcher, _main_loop
+    global _watcher, _main_loop, _infer_sem
     # 🟢 修复：在主线程的 lifespan 中捕获当前运行的 asyncio 事件循环
     _main_loop = asyncio.get_running_loop()
+    _infer_sem = asyncio.Semaphore(getattr(settings, "ML_MAX_CONCURRENCY", 1))
 
     # 1. 告警后台协程（替代 daemon 线程）
     alert_task = asyncio.create_task(alerter.worker_loop(), name="alert-worker")
@@ -169,6 +173,18 @@ def _block_ratio() -> float:
     blk = metrics.blocked_window.rate(60)
     return blk / req if req > 0 else 0.0
 
+def _get_infer_sem() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _infer_sems.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(INFER_CONCURRENCY)
+        _infer_sems[loop] = sem
+    return sem
+
+async def _run_blocking(fn, *args):
+        async with _get_infer_sem():
+            return await asyncio.to_thread(fn, *args)
+
 
 # ════════════════════════════════════════════════════════════════════════════
 #  代理核心与流式截断控制
@@ -219,16 +235,72 @@ async def proxy_upstream(request: Request, path: str):
         return JSONResponse({"error": "上游响应非 JSON"}, status_code=502)
 
 
-def _extract_sse_text(chunk_bytes: bytes) -> str:
+def _extract_sse_text(ev: bytes) -> str:
+    """从单条 SSE 事件中提取待审核文本；仅当 data 载荷严格为 [DONE] 时返回空串。"""
+    text = ev.decode("utf-8", errors="replace")
+    data_lines: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+    if not data_lines:
+        return ""
+
+    payload = "\n".join(data_lines).strip()
+    if not payload or payload == "[DONE]":
+        return ""
+
     try:
-        line = chunk_bytes.decode("utf-8", errors="ignore").strip()
-        if line.startswith("data:") and "[DONE]" not in line:
-            payload = json.loads(line[5:].strip())
-            delta = payload.get("choices", [{}])[0].get("delta", {})
-            return delta.get("content", "")
+        obj = json.loads(payload)
     except Exception:
-        pass
-    return ""
+        # 非标准 JSON 片段直接走原文审核，避免文本含 [DONE] 或特殊标记时漏检
+        return payload
+
+    if not isinstance(obj, dict):
+        return ""
+
+    parts: list[str] = []
+    for choice in obj.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta")
+        if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+            parts.append(delta["content"])
+        if isinstance(choice.get("text"), str):
+            parts.append(choice["text"])
+    return "".join(parts)
+
+MAX_EVENT_BYTES = 64 * 1024
+
+
+def _split_events(buf: bytes):
+    """切出已完整的 SSE 事件（以空行结尾），返回 (events, 剩余字节)。"""
+    events = []
+    while True:
+        hits = [(buf.find(s), len(s)) for s in (b"\r\n\r\n", b"\n\n", b"\r\r")]
+        hits = [(i, n) for i, n in hits if i != -1]
+        if not hits:
+            return events, buf
+        i, n = min(hits)
+        events.append(buf[: i + n])
+        buf = buf[i + n:]
+
+
+async def _guarded_events(chunks, check):
+    """按完整事件检测并转发；check 命中时抛 ConnectionResetError。"""
+    buf = b""
+    async for chunk in chunks:
+        if not chunk:
+            continue
+        buf += chunk
+        events, buf = _split_events(buf)
+        if len(buf) > MAX_EVENT_BYTES:
+            raise ConnectionResetError("Inline Threat Mitigation: oversized SSE event.")
+        for ev in events:
+            await check(ev)
+            yield ev
+    if buf:                      # 上游结束时没有结尾空行的最后一条
+        await check(buf)
+        yield buf
 
 
 async def proxy_upstream_stream(request: Request, path: str, body: dict):
@@ -241,54 +313,32 @@ async def proxy_upstream_stream(request: Request, path: str, body: dict):
     headers = {k: v for k, v in request.headers.items() if k.lower() not in excluded}
     stream_guard = detector.new_stream_guard() if settings.ENABLE_STREAM_GUARD else None
 
+    async def check(ev: bytes) -> None:
+        if not stream_guard:
+            return
+        text_piece = _extract_sse_text(ev)
+        if not text_piece:
+            metrics.record_stream_chunk(blocked=False)
+            return
+        blocked, result = await _run_blocking(stream_guard.feed, text_piece)
+        if blocked:
+            metrics.record_stream_chunk(blocked=True)
+            logger.warning(
+                f"🚨 [Inline Mitigation] 流式熔断! 类型: {result.get('threat_type')}, "
+                f"原因: {result.get('reason','')[:60]}"
+            )
+            asyncio.create_task(alerter.check_and_alert(result, _block_ratio()))
+            raise ConnectionResetError("Inline Threat Mitigation: hard termination.")
+
     async def generate():
         try:
             async with httpx.AsyncClient(timeout=settings.UPSTREAM_TIMEOUT) as client:
                 async with client.stream("POST", upstream_url,
                                          json=body, headers=headers) as resp:
-                    async for chunk in resp.aiter_bytes():  # Step 2: async for + aiter_bytes
-                        if not chunk:
-                            continue
-                        if stream_guard:
-                            text_piece = _extract_sse_text(chunk)
-                            if text_piece:
-                                blocked, result = stream_guard.feed(text_piece)
-                                # metrics.record_stream_chunk(blocked=blocked)
-                                if blocked:
-                                    # block_event = json.dumps({
-                                    #     "id": "chatcmpl-guard-stream-blocked",
-                                    #     "object": "chat.completion.chunk",
-                                    #     "choices": [{"index": 0,
-                                    #                  "delta": {"content": settings.SAFE_REPLY_MESSAGE},
-                                    #                  "finish_reason": "stop"}],
-                                    #     "_guard": {"blocked": True,
-                                    #                "threat_type": result.get("threat_type"),
-                                    #                "reason": result.get("reason")}
-                                    # })
-                                    # yield f"data: {block_event}\n\ndata: [DONE]\n\n".encode()
-                                    # logger.warning(
-                                    #     f"🚫 流式拦截 | {result.get('threat_type')} | "
-                                    #     f"{result.get('reason','')[:60]}"
-                                    # )
-                                    # return
-                                    logger.warning(
-                                        f"🚨 [Inline Mitigation] 安全规则流式熔断! "
-                                        f"类型: {result.get('threat_type')}, 原因: {result.get('reason','')[:60]}"
-                                    )
-                                    # 异步派发告警任务（Fire-and-forget，绝不阻塞当前断流核心周期）
-                                    asyncio.create_task(alerter.check_and_alert(result, _block_ratio()))
-                                    
-                                    # 【硬截断核心】引发底层连接重置，中断 ASGI 容器 Chunk 生命周期，
-                                    # 导致下游客户端在协议层捕获类似 io.ErrUnexpectedEOF 的非正常流终止异常。
-                                    raise ConnectionResetError(
-                                        "Inline Threat Mitigation: Zero-day exploit isolated immediately via hard termination."
-                                    )
-                            else:
-                                metrics.record_stream_chunk(blocked=False)
-                        yield chunk
-
+                    async for ev in _guarded_events(resp.aiter_bytes(), check):
+                        yield ev
             if stream_guard:
-                blocked, result = stream_guard.flush()
+                blocked, result = await _run_blocking(stream_guard.flush)
                 if blocked:
                     metrics.record_stream_chunk(blocked=True)
                     logger.warning(f"🚨 [Inline Mitigation] Flush 阶段触发拦截! 类型: {result.get('threat_type')}")
@@ -329,7 +379,7 @@ async def handle_llm_request(request: Request, path: str):
 
     if text.strip():
         t_detect = time.perf_counter()
-        result = detector.detect(text)   # 同步纯CPU，不需要 await
+        result = await _run_blocking(detector.detect, text)
         latency_ms = (time.perf_counter() - t_detect) * 1000
         result["latency_ms"] = latency_ms
         metrics.record_detect_latency(latency_ms)
@@ -413,7 +463,7 @@ async def guard_check(request: Request):
     except Exception:
         raise HTTPException(status_code=400, detail='需要 JSON: {"text": "..."}')
     t0 = time.perf_counter()
-    result = detector.detect(text)
+    result = await _run_blocking(detector.detect, text)
     result["latency_ms"] = round((time.perf_counter() - t0) * 1000, 3)
     return result                     # Step 1: 直接 return dict
 
@@ -434,13 +484,19 @@ async def guard_reload():
 async def guard_stats():
     req1m = metrics.req_window.rate(60)
     blk1m = metrics.blocked_window.rate(60)
+    latency_win = getattr(metrics, "latency_window", None)
+    detect_latency_avg_ms = (
+        round(latency_win.rate(60) / req1m, 2)
+        if (req1m > 0 and latency_win is not None and hasattr(latency_win, "rate"))
+        else 0
+    )
     return {
         "uptime_sec": round(time.time() - _start_time),
         "requests_1m": int(req1m),
         "blocked_1m": int(blk1m),
         "block_ratio_1m": round(blk1m / req1m, 4) if req1m > 0 else 0,
         "rule_count": detector.rule_count,
-        "detect_latency_avg_ms": round(m.latency_window.rate(60) / req1m, 2) if req1m > 0 else 0,
+        "detect_latency_avg_ms": detect_latency_avg_ms,
         "model_loaded": detector.model_loaded,
     }
 

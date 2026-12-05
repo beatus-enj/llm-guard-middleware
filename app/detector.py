@@ -10,6 +10,7 @@ import time
 import logging
 import re
 from typing import Tuple, Optional, Dict, Any
+import threading
 
 # 导入 Rust 编译的原生二进制扩展模块
 import llm_guard_rust
@@ -28,6 +29,7 @@ class MLClassifier:
         self.cache_dir = settings.ML_MODEL_CACHE_DIR
         self.loaded = False
         self.pipeline = None
+        self._lock = threading.Lock()
         
         if self.enabled:
             self._load_model()
@@ -62,7 +64,8 @@ class MLClassifier:
         
         try:
             # 限制单次语义推理长度，防止极端长文本拖垮 CPU P99 延迟
-            results = self.pipeline(text[:1024])
+            with self._lock:
+                results = self.pipeline(text[:1024])
             if results and isinstance(results[0], list):
                 scores = {r["label"].lower(): r["score"] for r in results[0]}
             elif results:
