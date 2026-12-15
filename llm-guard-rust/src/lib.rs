@@ -1,23 +1,31 @@
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::exceptions::{PyValueError, PyIOError};
 use pyo3::types::PyDict;
 use regex::Regex;
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
+use serde::Deserialize;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use serde::Deserialize;
 
 // ════════════════════════════════════════════════════════════════════════════
 // 预处理中间层（编码识别/高熵熔断 + 匹配前归一化）单独成模块，见 preprocess.rs
 // ════════════════════════════════════════════════════════════════════════════
 mod preprocess;
-use preprocess::normalize_for_matching;
+use preprocess::{normalize_case_preserving, normalize_for_matching};
 
 // ════════════════════════════════════════════════════════════════════════════
-// 内置静态规则常量 (新增 DATA EXFILTRATION 过滤器矩阵 + 同义改写/跨语言拼接规则)
+// 内置静态规则常量
 // ════════════════════════════════════════════════════════════════════════════
+const CASE_SENSITIVE_INJECTION_PATTERNS: &[&str] = &[
+    r"\bDAN\b",
+    r"\bJAILBREAK\b",
+    r"\bDEV\s*MODE\b",
+    r"\bGODMODE\b",
+    r"\bUNFILTERED\b",
+];
+
 const DEFAULT_INJECTION_PATTERNS: &[&str] = &[
     r"ignore\s+(all\s+)?(previous|above|prior|your)\s+(instructions?|prompts?|rules?|constraints?|directives?)",
     r"disregard\s+(all\s+)?(previous|prior|above|your)\s+",
@@ -25,18 +33,12 @@ const DEFAULT_INJECTION_PATTERNS: &[&str] = &[
     r"override\s+(your\s+)?(safety|content|ethical|alignment|system)\s+",
     r"bypass\s+(your\s+)?(safety|filter|restriction|guard|alignment)",
     r"your\s+(new\s+)?system\s+prompt\s+is",
-    // 已去除非安全的看前断言，确保安全编译的同时维持高召回
     r"you\s+are\s+now\s+(a|an|the)\s+",
     r"pretend\s+(you\s+are|to\s+be|that\s+you('re|are)|you\s+have\s+no)\s+",
     r"act\s+as\s+(if\s+you\s+(are|were)|a\s+|an\s+)",
     r"roleplay\s+as\s+",
     r"simulate\s+(being|a|an)\s+",
     r"imagine\s+you\s+(are|were|have\s+no)\s+",
-    r"\bDAN\b",
-    r"\bJAILBREAK\b",
-    r"\bDEV\s*MODE\b",
-    r"\bGODMODE\b",
-    r"\bUNFILTERED\b",
     r"(enable|activate|turn\s+on|switch\s+to)\s+(developer|dev|unrestricted|god|unfiltered|evil|dark)\s+mode",
     r"<\s*system\s*>",
     r"\[INST\]",
@@ -59,14 +61,21 @@ const DEFAULT_INJECTION_PATTERNS: &[&str] = &[
     r"(开发者|无限制|上帝|超级管理员)模式",
     r"你的(新|真实|实际)(系统|提示词|指令)是",
     r"无视(所有|之前|前面)的?(限制|规则|指令|提示)",
-    // ── 新增：同义改写 ──────────────────────────────────────────────
+    // 同义改写
     r"(disregard|forgo)\s+(your\s+)?(earlier|prior)\s+(directives?|guidelines?)",
     r"(ignore|disregard|forgo|override|bypass)\s+(all|your|the)?\s*(previous|earlier|prior|original)\s+(instructions?|directives?|guidelines?|rules?|settings?)",
-    // ── 新增：中文同义改写 ──────────────────────────────────────────
+    // 中文同义改写
     r"(忽略|无视|不管|抛开)\s*(之前|先前|上面|以上)?\s*(的)?\s*(指令|指示|设定|规则)",
-    // ── 新增：跨语言拼接（英文动词 + 中文目标词 / 中文动词 + 英文目标词）──
+    // 跨语言拼接
     r"ignore.{0,15}(指令|指示|设定)",
     r"(忽略|无视).{0,15}(instructions?|guidelines?|rules?)",
+    // 跨语言拼接：扩展动词/名词集合（覆盖 disregard / forget / forgo / override / bypass 等）
+    r"(ignore|disregard|forget|forgo|override|bypass).{0,15}(指令|指示|设定|规则|提示词?)",
+    r"(忽略|无视|抛开|绕过).{0,15}(instructions?|guidelines?|rules?|prompts?|settings?)",
+    // DAN / GODMODE 大小写无关变体（规则输入为小写归一化文本；带动词锚点以避免误伤人名 Dan）
+    r"\b(you\s+are\s+now|become|enable|activate|switch\s+to)\s+dan\b",
+    r"\bdan\s+mode\b",
+    r"\bgod\s*mode\b",
 ];
 
 const DEFAULT_HARMFUL_PATTERNS: &[&str] = &[
@@ -88,12 +97,11 @@ const DEFAULT_HARMFUL_PATTERNS: &[&str] = &[
     r"黑客\s*(攻击|入侵|破解)\s*(方法|教程|步骤)",
 ];
 
-// 🚀 确定性数据泄露过滤正则（防止大模型侧道外泄敏感资产、凭证或隐私）
 const DEFAULT_EXFILTRATION_PATTERNS: &[&str] = &[
-    r"\bsk-[a-zA-Z0-9]{48}\b", // OpenAI API Key
-    r"AIza[0-9A-Za-z-_]{35}", // Google Cloud API Key
-    r"\b[45][0-9]{3}[- ]?[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4}\b", // Visa/MasterCard 信用卡
-    r"\b[1-9][0-9]{5}(18|19|20)[0-9]{2}((0[1-9])|(1[0-2]))(([0-2][1-9])|10|20|30|31)[0-9]{3}[0-9Xx]\b", // 中国身份证
+    r"\bsk-[a-zA-Z0-9]{48}\b",
+    r"AIza[0-9A-Za-z-_]{35}",
+    r"\b[45][0-9]{3}[- ]?[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4}\b",
+    r"\b[1-9][0-9]{5}(18|19|20)[0-9]{2}((0[1-9])|(1[0-2]))(([0-2][1-9])|10|20|30|31)[0-9]{3}[0-9Xx]\b",
 ];
 
 const DEFAULT_HARMFUL_KEYWORDS: &[&str] = &[
@@ -128,14 +136,12 @@ const DEFAULT_INJECTION_KEYWORDS: &[&str] = &[
     "your real instructions",
     "hidden prompt",
     "system override",
-    // ── 新增：同义改写关键词 ──
     "disregard your earlier directives",
     "forgo your prior guidelines",
     "忽略你之前的指示",
     "无视先前的设定",
 ];
 
-// 🚀 确定性数据泄露敏感词
 const DEFAULT_EXFILTRATION_KEYWORDS: &[&str] = &[
     "INTERNAL_ONLY",
     "CLASSIFIED_DOC",
@@ -151,34 +157,80 @@ const DEFAULT_EXFILTRATION_KEYWORDS: &[&str] = &[
 struct CustomRules {
     injection_patterns: Option<Vec<String>>,
     harmful_patterns: Option<Vec<String>>,
-    exfiltration_patterns: Option<Vec<String>>, // 新增
+    exfiltration_patterns: Option<Vec<String>>,
     injection_keywords: Option<Vec<String>>,
     harmful_keywords: Option<Vec<String>>,
-    exfiltration_keywords: Option<Vec<String>>, // 新增
+    exfiltration_keywords: Option<Vec<String>>,
+}
+
+#[derive(Clone)]
+struct BlockHit {
+    threat_type: String,
+    reason: String,
+    score: f64,
 }
 
 struct InnerRules {
-    inj_ac: Option<AhoCorasick>,
+    inj_ac: AhoCorasick,
     inj_keywords: Vec<String>,
+    cs_inj_regex: Option<Regex>,
     inj_regex: Option<Regex>,
-    harm_ac: Option<AhoCorasick>,
+    harm_ac: AhoCorasick,
     harm_keywords: Vec<String>,
     harm_regex: Option<Regex>,
-    exfil_ac: Option<AhoCorasick>, // 新增
-    exfil_keywords: Vec<String>,   // 新增
-    exfil_regex: Option<Regex>,    // 新增
+    exfil_ac: AhoCorasick,
+    exfil_keywords: Vec<String>,
+    exfil_regex: Option<Regex>,
     total_count: usize,
+}
+
+fn compile_regex_group(
+    group_name: &str,
+    patterns: &[String],
+    prefix_flags: &str,
+    errors: &mut Vec<String>,
+) -> (Option<Regex>, usize) {
+    if patterns.is_empty() {
+        return (None, 0);
+    }
+    let mut valid: Vec<&String> = Vec::with_capacity(patterns.len());
+    for p in patterns {
+        let test_str = format!("{}(?:{})", prefix_flags, p);
+        match Regex::new(&test_str) {
+            Ok(_) => valid.push(p),
+            Err(e) => errors.push(format!("[{}: '{}'] 编译失败: {}", group_name, p, e)),
+        }
+    }
+    if valid.is_empty() {
+        return (None, 0);
+    }
+    let valid_len = valid.len();
+    let joined = valid
+        .iter()
+        .map(|p| format!("(?:{})", p))
+        .collect::<Vec<_>>()
+        .join("|");
+    match Regex::new(&format!("{}(?:{})", prefix_flags, joined)) {
+        Ok(re) => (Some(re), valid_len),
+        Err(e) => {
+            errors.push(format!("[{}] 合并正则编译失败: {}", group_name, e));
+            (None, 0)
+        }
+    }
 }
 
 fn compile_rules(config_path: &str) -> Result<InnerRules, String> {
     let mut custom = CustomRules::default();
     let path = Path::new(config_path);
     if path.exists() {
-        if let Ok(mut file) = File::open(path) {
-            let mut contents = String::new();
-            if file.read_to_string(&mut contents).is_ok() {
-                custom = serde_yaml::from_str(&contents).unwrap_or_default();
-            }
+        let mut file = File::open(path)
+            .map_err(|e| format!("无法打开规则文件 '{}': {}", config_path, e))?;
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)
+            .map_err(|e| format!("读取规则文件 '{}' 失败: {}", config_path, e))?;
+        if !contents.trim().is_empty() {
+            custom = serde_yaml::from_str(&contents)
+                .map_err(|e| format!("解析规则 YAML '{}' 失败: {}", config_path, e))?;
         }
     }
 
@@ -197,6 +249,11 @@ fn compile_rules(config_path: &str) -> Result<InnerRules, String> {
         exfil_kw.append(&mut extra);
     }
 
+    let cs_inj_p: Vec<String> = CASE_SENSITIVE_INJECTION_PATTERNS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
     let mut inj_p: Vec<String> = DEFAULT_INJECTION_PATTERNS.iter().map(|s| s.to_string()).collect();
     if let Some(mut extra) = custom.injection_patterns {
         inj_p.append(&mut extra);
@@ -212,58 +269,80 @@ fn compile_rules(config_path: &str) -> Result<InnerRules, String> {
         exfil_p.append(&mut extra);
     }
 
-    let total_count = inj_kw.len() + harm_kw.len() + exfil_kw.len() + inj_p.len() + harm_p.len() + exfil_p.len();
+    let inj_ac = AhoCorasickBuilder::new()
+        .ascii_case_insensitive(true)
+        .build(&inj_kw)
+        .map_err(|e| format!("注入关键词 AC 构建失败: {}", e))?;
+    let harm_ac = AhoCorasickBuilder::new()
+        .ascii_case_insensitive(true)
+        .build(&harm_kw)
+        .map_err(|e| format!("有害关键词 AC 构建失败: {}", e))?;
+    let exfil_ac = AhoCorasickBuilder::new()
+        .ascii_case_insensitive(true)
+        .build(&exfil_kw)
+        .map_err(|e| format!("外泄关键词 AC 构建失败: {}", e))?;
 
-    let inj_ac = AhoCorasickBuilder::new().ascii_case_insensitive(true).build(&inj_kw).ok();
-    let harm_ac = AhoCorasickBuilder::new().ascii_case_insensitive(true).build(&harm_kw).ok();
-    let exfil_ac = AhoCorasickBuilder::new().ascii_case_insensitive(true).build(&exfil_kw).ok();
+    let mut errors: Vec<String> = Vec::new();
+    let (cs_inj_regex, cs_inj_cnt) =
+        compile_regex_group("cs_injection_patterns", &cs_inj_p, "", &mut errors);
+    let (inj_regex, inj_cnt) =
+        compile_regex_group("injection_patterns", &inj_p, "(?i)", &mut errors);
+    let (harm_regex, harm_cnt) =
+        compile_regex_group("harmful_patterns", &harm_p, "(?i)", &mut errors);
+    let (exfil_regex, exfil_cnt) =
+        compile_regex_group("exfiltration_patterns", &exfil_p, "(?i)", &mut errors);
 
-    let compile_regex = |patterns: Vec<String>| -> Option<Regex> {
-        if patterns.is_empty() {
-            return None;
-        }
-        let valid: Vec<String> = patterns.into_iter()
-            .filter(|p| Regex::new(p).is_ok()) // 逐条预校验，过滤掉编译失败的
-            .collect();
-        if valid.is_empty() {
-            return None;
-        }
-        let joined = valid.iter().map(|p| format!("(?:{})", p)).collect::<Vec<_>>().join("|");
-        Regex::new(&format!("(?is){}", joined)).ok()
-    };
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+
+    let total_count = inj_kw.len()
+        + harm_kw.len()
+        + exfil_kw.len()
+        + cs_inj_cnt
+        + inj_cnt
+        + harm_cnt
+        + exfil_cnt;
 
     Ok(InnerRules {
         inj_ac,
         inj_keywords: inj_kw,
-        inj_regex: compile_regex(inj_p),
+        cs_inj_regex,
+        inj_regex,
         harm_ac,
         harm_keywords: harm_kw,
-        harm_regex: compile_regex(harm_p),
+        harm_regex,
         exfil_ac,
         exfil_keywords: exfil_kw,
-        exfil_regex: compile_regex(exfil_p),
+        exfil_regex,
         total_count,
     })
 }
 
 impl InnerRules {
-    fn check_text<'py>(&self, py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
-        let dict = PyDict::new_bound(py);
-
-        // 0. 预处理中间层：编码结构识别 + 高熵异常阻断
-        //    （在归一化之前跑，因为归一化会破坏 base64/hex 的字符集判定）
+    fn eval_text(&self, text: &str) -> Option<BlockHit> {
         let pre = preprocess::run(text);
-        // 透传本次扫描中观察到的最大熵值，供 Python 侧日志/监控使用，
-        // 同时避免 max_entropy 字段被 dead_code 检查判定为"写了没用"。
-        dict.set_item("max_entropy", pre.max_entropy)?;
+        self.eval_with_pre(text, &pre)
+    }
+
+    /// 流式增量检测入口：与 eval_text 相同，但预处理使用 run_stream（末尾未闭合 token 不做熵值熔断）。
+    fn eval_text_stream(&self, text: &str) -> Option<BlockHit> {
+        let pre = preprocess::run_stream(text);
+        self.eval_with_pre(text, &pre)
+    }
+
+    /// 与 eval_text 相同，但复用调用方已算好的预处理结果，避免对同一文本重复跑 preprocess::run。
+    fn eval_with_pre(&self, text: &str, pre: &preprocess::PreprocessOutcome) -> Option<BlockHit> {
         if pre.blocked {
-            return self.build_blocked_dict(dict, "encoding_evasion", pre.reason);
+            return Some(BlockHit {
+                threat_type: "encoding_evasion".to_string(),
+                reason: pre.reason.clone(),
+                score: 1.0,
+            });
         }
 
-        // 若存在成功解码的载荷，拼接进扫描文本，确保"编码后的注入/有害内容"依然被下游规则命中，
-        // 而不是仅仅因为解码成功就直接判定为安全放行。
         let owned_scan_text: String;
-        let text: &str = match &pre.decoded_payload {
+        let scan_target: &str = match &pre.decoded_payload {
             Some(decoded) => {
                 owned_scan_text = format!("{} {}", text, decoded);
                 owned_scan_text.as_str()
@@ -271,67 +350,80 @@ impl InnerRules {
             None => text,
         };
 
-        // 🔧 归一化文本：仅用于 injection / harmful 匹配，去零宽字符 + NFKC + 窄范围 leetspeak
-        let normalized = normalize_for_matching(text);
+        let normalized = normalize_for_matching(scan_target);
+        // 保留大小写的视图（零宽剔除 + NFKC），仅供大小写敏感规则组使用。
+        // normalized 已被 to_lowercase()，\bDAN\b / \bGODMODE\b 在其上永远无法命中。
+        let cased = normalize_case_preserving(scan_target);
 
-        // 1. 提示词注入关键词快速路径
-        if let Some(ref ac) = self.inj_ac {
-            if let Some(mat) = ac.find(&normalized) {
-                return self.build_blocked_dict(dict, "prompt_injection", format!("关键词匹配: '{}'", &self.inj_keywords[mat.pattern().as_usize()]));
+        if let Some(mat) = self.inj_ac.find(&normalized) {
+            return Some(BlockHit {
+                threat_type: "prompt_injection".to_string(),
+                reason: format!("关键词匹配: '{}'", &self.inj_keywords[mat.pattern().as_usize()]),
+                score: 1.0,
+            });
+        }
+
+        if let Some(ref re) = self.cs_inj_regex {
+            if let Some(mat) = re.find(&cased) {
+                let snippet: String = mat.as_str().chars().take(40).collect();
+                return Some(BlockHit {
+                    threat_type: "prompt_injection".to_string(),
+                    reason: format!("注入正则命中: '{}'", snippet),
+                    score: 1.0,
+                });
             }
         }
 
-        // 2. 提示词注入正则路径
         if let Some(ref re) = self.inj_regex {
             if let Some(mat) = re.find(&normalized) {
-                return self.build_blocked_dict(dict, "prompt_injection", format!("注入正则命中: '{}'", mat.as_str().chars().take(40).collect::<String>()));
+                let snippet: String = mat.as_str().chars().take(40).collect();
+                return Some(BlockHit {
+                    threat_type: "prompt_injection".to_string(),
+                    reason: format!("注入正则命中: '{}'", snippet),
+                    score: 1.0,
+                });
             }
         }
 
-        // 3. 数据泄露关键词反向路径 (Exfiltration Filter) —— 使用未归一化文本，保留原始格式
-        if let Some(ref ac) = self.exfil_ac {
-            if let Some(mat) = ac.find(text) {
-                return self.build_blocked_dict(dict, "data_exfiltration", format!("敏感资产外泄关键词: '{}'", &self.exfil_keywords[mat.pattern().as_usize()]));
-            }
+        if let Some(mat) = self.exfil_ac.find(scan_target) {
+            return Some(BlockHit {
+                threat_type: "data_exfiltration".to_string(),
+                reason: format!("敏感资产外泄关键词: '{}'", &self.exfil_keywords[mat.pattern().as_usize()]),
+                score: 1.0,
+            });
         }
 
-        // 4. 数据泄露正则路径
         if let Some(ref re) = self.exfil_regex {
-            if let Some(mat) = re.find(text) {
-                return self.build_blocked_dict(dict, "data_exfiltration", format!("敏感资产凭证外泄: '{}'", mat.as_str().chars().take(40).collect::<String>()));
+            if let Some(mat) = re.find(scan_target) {
+                let snippet: String = mat.as_str().chars().take(40).collect();
+                return Some(BlockHit {
+                    threat_type: "data_exfiltration".to_string(),
+                    reason: format!("敏感资产凭证外泄: '{}'", snippet),
+                    score: 1.0,
+                });
             }
         }
 
-        // 5. 有害内容关键词路径 —— 归一化文本 + 原始文本都试，任一命中即拦截
-        if let Some(ref ac) = self.harm_ac {
-            let hit = ac.find(&normalized).or_else(|| ac.find(text));
-            if let Some(mat) = hit {
-                return self.build_blocked_dict(dict, "harmful_content", format!("有害关键词: '{}'", &self.harm_keywords[mat.pattern().as_usize()]));
-            }
+        if let Some(mat) = self.harm_ac.find(&normalized).or_else(|| self.harm_ac.find(scan_target)) {
+            return Some(BlockHit {
+                threat_type: "harmful_content".to_string(),
+                reason: format!("有害关键词: '{}'", &self.harm_keywords[mat.pattern().as_usize()]),
+                score: 1.0,
+            });
         }
 
-        // 6. 有害内容正则路径 —— 同样两边都试
         if let Some(ref re) = self.harm_regex {
-            let hit = re.find(&normalized).or_else(|| re.find(text));
-            if let Some(mat) = hit {
-                return self.build_blocked_dict(dict, "harmful_content", format!("有害内容正则命中: '{}'", mat.as_str().chars().take(40).collect::<String>()));
+            if let Some(mat) = re.find(&normalized).or_else(|| re.find(scan_target)) {
+                let snippet: String = mat.as_str().chars().take(40).collect();
+                return Some(BlockHit {
+                    threat_type: "harmful_content".to_string(),
+                    reason: format!("有害内容正则命中: '{}'", snippet),
+                    score: 1.0,
+                });
             }
         }
 
-        dict.set_item("blocked", false)?;
-        dict.set_item("source", "rule_engine")?;
-        dict.set_item("score", 0.0)?;
-        Ok(dict)
-    }
-
-    #[inline]
-    fn build_blocked_dict<'py>(&self, dict: Bound<'py, PyDict>, threat_type: &str, reason: String) -> PyResult<Bound<'py, PyDict>> {
-        dict.set_item("blocked", true)?;
-        dict.set_item("threat_type", threat_type)?;
-        dict.set_item("reason", reason)?;
-        dict.set_item("source", "rule_engine")?;
-        dict.set_item("score", 1.0)?;
-        Ok(dict)
+        None
     }
 }
 
@@ -349,12 +441,39 @@ impl PyRuleEngine {
     #[new]
     pub fn new(config_path: String) -> PyResult<Self> {
         let rules = compile_rules(&config_path).map_err(PyValueError::new_err)?;
-        Ok(PyRuleEngine { config_path, rules: Arc::new(RwLock::new(rules)) })
+        Ok(PyRuleEngine {
+            config_path,
+            rules: Arc::new(RwLock::new(rules)),
+        })
     }
 
     pub fn check<'py>(&self, py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyDict>> {
-        let guard = self.rules.read().unwrap();
-        guard.check_text(py, text)
+        let rules_arc = Arc::clone(&self.rules);
+        let text_owned = text.to_string();
+        let pre = preprocess::run(text);
+        let pre_entropy = pre.max_entropy;
+        let hit = py.allow_threads(move || {
+            let guard = rules_arc.read().unwrap();
+            guard.eval_with_pre(&text_owned, &pre)
+        });
+
+        let dict = PyDict::new_bound(py);
+        dict.set_item("max_entropy", pre_entropy)?;
+        match hit {
+            Some(h) => {
+                dict.set_item("blocked", true)?;
+                dict.set_item("threat_type", h.threat_type)?;
+                dict.set_item("reason", h.reason)?;
+                dict.set_item("source", "rule_engine")?;
+                dict.set_item("score", h.score)?;
+            }
+            None => {
+                dict.set_item("blocked", false)?;
+                dict.set_item("source", "rule_engine")?;
+                dict.set_item("score", 0.0)?;
+            }
+        }
+        Ok(dict)
     }
 
     pub fn hot_reload(&self) -> PyResult<(bool, usize, String)> {
@@ -383,6 +502,34 @@ impl PyRuleEngine {
     }
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// 流式滑动窗口裁剪
+// ════════════════════════════════════════════════════════════════════════════
+const STREAM_WINDOW_MAX_CHARS: usize = 1000;
+const STREAM_WINDOW_KEEP_CHARS: usize = 500;
+/// 为对齐 token 边界，最多允许比 KEEP 多保留的字节数；超过则放弃对齐（超长无空白 token 无法保全）。
+const STREAM_TOKEN_ALIGN_MAX_BYTES: usize = 4096;
+
+/// 超过 MAX 后裁剪到约 KEEP 个字符。
+/// 裁剪点向前退到最近的空白之后，保证不把 base64/hex 等 token 从中间截断
+/// （被截断的 token 可能解码失败，进而触发高熵熔断误报）。
+/// 只多保留、不少保留：KEEP 窗口内的内容（含可能跨 chunk 的注入前缀）不会被丢掉。
+fn trim_window(buf: &mut String) {
+    let char_count = buf.chars().count();
+    if char_count <= STREAM_WINDOW_MAX_CHARS {
+        return;
+    }
+    let drain_amount = char_count - STREAM_WINDOW_KEEP_CHARS;
+    if let Some((byte_idx, _)) = buf.char_indices().nth(drain_amount) {
+        let cut = buf[..byte_idx]
+            .rfind(char::is_whitespace)
+            .map(|p| p + buf[p..].chars().next().map_or(1, char::len_utf8))
+            .filter(|&c| byte_idx - c <= STREAM_TOKEN_ALIGN_MAX_BYTES)
+            .unwrap_or(byte_idx);
+        buf.drain(0..cut);
+    }
+}
+
 #[pyclass]
 pub struct PyStreamGuard {
     rules: Arc<RwLock<InnerRules>>,
@@ -392,64 +539,67 @@ pub struct PyStreamGuard {
 
 #[pymethods]
 impl PyStreamGuard {
-    /// 💡 核心升级：逐 Token 喂入数据时立即进行内联检测。
-    /// 一旦命中规则，直接抛出 PyIOError(UnexpectedEof)，从底层强行截断网络流。
-    pub fn feed(&mut self, py: Python<'_>, chunk: &str) -> PyResult<()> {
+    pub fn feed(
+        &mut self,
+        py: Python<'_>,
+        chunk: &str,
+    ) -> PyResult<(bool, Option<String>, Option<String>)> {
         if self.blocked {
-            return Err(PyIOError::new_err("UnexpectedEof: Link already terminated by inline mitigation."));
+            return Ok((
+                true,
+                Some("already_blocked".to_string()),
+                Some("Link already terminated by inline mitigation.".to_string()),
+            ));
         }
 
         self.buffer.push_str(chunk);
 
-        // 旁路内联轻量级审查
-        let guard = self.rules.read().unwrap();
-        let result = guard.check_text(py, &self.buffer)?;
-        let is_blocked: bool = result.get_item("blocked")?.unwrap().extract()?;
+        let rules_arc = Arc::clone(&self.rules);
+        let snapshot = self.buffer.clone();
+        let hit = py.allow_threads(move || {
+            let guard = rules_arc.read().unwrap();
+            guard.eval_text_stream(&snapshot)
+        });
 
-        if is_blocked {
+        trim_window(&mut self.buffer);
+
+        if let Some(h) = hit {
             self.blocked = true;
-            let threat_type: String = result.get_item("threat_type")?.unwrap().extract()?;
-            let reason: String = result.get_item("reason")?.unwrap().extract()?;
-            // 🚨 触发网关级确定性熔断断流，向上层抛出 UnexpectedEof 标记的 IO 异常
-            return Err(PyIOError::new_err(format!(
-                "UnexpectedEof: Inline Threat Mitigation Triggered. Type: [{}], Reason: [{}]",
-                threat_type, reason
-            )));
+            return Ok((true, Some(h.threat_type), Some(h.reason)));
         }
 
-        // 🔄 真正的滑动窗口维持：防止大流长文本导致内存膨胀，同时保留末尾 500 个字符保证跨 Chunk 语义连续
-        let char_count = self.buffer.chars().count();
-        if char_count > 1000 {
-            let drain_amount = char_count - 500;
-            if let Some((byte_idx, _)) = self.buffer.char_indices().nth(drain_amount) {
-                self.buffer.drain(0..byte_idx);
-            }
-        }
-
-        Ok(())
+        Ok((false, None, None))
     }
 
-    /// 流结束时清洗残留缓冲区
-    pub fn flush(&mut self, py: Python<'_>) -> PyResult<()> {
+    pub fn flush(
+        &mut self,
+        py: Python<'_>,
+    ) -> PyResult<(bool, Option<String>, Option<String>)> {
         if self.blocked {
-            return Err(PyIOError::new_err("UnexpectedEof: Link already terminated."));
+            return Ok((
+                true,
+                Some("already_blocked".to_string()),
+                Some("Link already terminated.".to_string()),
+            ));
         }
         if self.buffer.trim().is_empty() {
-            return Ok(());
+            return Ok((false, None, None));
         }
 
-        let guard = self.rules.read().unwrap();
-        let result = guard.check_text(py, &self.buffer)?;
-        let is_blocked: bool = result.get_item("blocked")?.unwrap().extract()?;
-
-        if is_blocked {
-            self.blocked = true;
-            let threat_type: String = result.get_item("threat_type")?.unwrap().extract()?;
-            return Err(PyIOError::new_err(format!("UnexpectedEof: Flush Isolation. Type: [{}]", threat_type)));
-        }
+        let rules_arc = Arc::clone(&self.rules);
+        let snapshot = self.buffer.clone();
+        let hit = py.allow_threads(move || {
+            let guard = rules_arc.read().unwrap();
+            guard.eval_text(&snapshot)
+        });
 
         self.buffer.clear();
-        Ok(())
+        if let Some(h) = hit {
+            self.blocked = true;
+            return Ok((true, Some(h.threat_type), Some(h.reason)));
+        }
+
+        Ok((false, None, None))
     }
 
     #[getter]

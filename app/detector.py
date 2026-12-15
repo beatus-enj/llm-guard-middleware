@@ -30,7 +30,7 @@ class MLClassifier:
         self.loaded = False
         self.pipeline = None
         self._lock = threading.Lock()
-        
+
         if self.enabled:
             self._load_model()
 
@@ -38,7 +38,7 @@ class MLClassifier:
         try:
             from transformers import pipeline as hf_pipeline
             logger.info(f"⏳ 正在加载 DeBERTa-v3 安全分类模型: {self.model_name}")
-            
+
             # 工业落地提示：建议在生产环境中将模型导出为 ONNX 并使用 INT8 量化，
             # 此处保持 pipeline 接口，底层可无缝桥接 onnxruntime
             self.pipeline = hf_pipeline(
@@ -61,7 +61,7 @@ class MLClassifier:
     def check(self, text: str) -> dict:
         if not self.enabled or not self.loaded:
             return {"blocked": False, "source": "ml_model", "score": 0.0, "skipped": True}
-        
+
         try:
             # 限制单次语义推理长度，防止极端长文本拖垮 CPU P99 延迟
             with self._lock:
@@ -75,7 +75,7 @@ class MLClassifier:
 
             # 兼容标准通用安全模型标签映射
             toxic = max(scores.get("toxic", 0), scores.get("label_1", 0), scores.get("harmful", 0))
-            
+
             if toxic >= self.threshold:
                 return {
                     "blocked": True,
@@ -97,20 +97,21 @@ class RustStreamGuardProxy:
     - 阶段 1：Token 级实时喂入纯 Rust 内核，死守高频显性规则 (Aho-Corasick / Regex)
     - 阶段 2：未命中规则时，拼入内部 StringBuffer，一旦触及句子边界，触发 DeBERTa-v3 异步深度语义精筛
     """
-    def __init__(self, raw_rust_guard: llm_guard_rust.PyStreamGuard, ml_classifier: Optional[MLClassifier] = None):
+    def __init__(self, raw_rust_guard: Optional[llm_guard_rust.PyStreamGuard], ml_classifier: Optional[MLClassifier] = None):
         self._inner = raw_rust_guard
         self._ml_classifier = ml_classifier
         self._is_blocked = False
         self._block_result = None
-        
+
         # 引入句子边界缓冲区，避免碎片化 Token 推理导致的语义失真与算力浪费
         self._buffer = ""
         # 匹配中文和英文的标准断句符（句号、问号、感叹号、换行符）
-        self._sentence_delimiter = re.compile(r'.*?[。！？\n!?]')
+        self._sentence_delimiter = re.compile(r'.*?[。！？\n!?.]')
 
     @property
     def is_blocked(self) -> bool:
-        return self._inner.is_blocked or self._is_blocked
+        inner_blocked = bool(self._inner.is_blocked) if self._inner is not None else False
+        return inner_blocked or self._is_blocked
 
     def feed(self, chunk: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """
@@ -120,40 +121,30 @@ class RustStreamGuardProxy:
             return True, self._block_result
 
         # ─── 【阶段 1】Rust 规则引擎高速粗筛路径 (< 1ms) ───
-        try:
-            self._inner.feed(chunk)
-        except OSError as e:
-            err_msg = str(e)
-            if "UnexpectedEof" in err_msg:
+        if self._inner is not None:
+            blocked, threat_type, reason = self._inner.feed(chunk)
+            if blocked:
                 self._is_blocked = True
-                threat_type = "unknown"
-                reason = err_msg
-                type_match = re.search(r"Type:\s*\[(.*?)\]", err_msg)
-                reason_match = re.search(r"Reason:\s*\[(.*?)\]", err_msg)
-                if type_match: threat_type = type_match.group(1)
-                if reason_match: reason = reason_match.group(1)
-                
                 self._block_result = {
                     "blocked": True,
-                    "threat_type": threat_type,
-                    "reason": reason,
+                    "threat_type": threat_type or "unknown",
+                    "reason": reason or "Rust 内核触发断流隔离",
                     "source": "rule_engine",
                     "score": 1.0
                 }
                 logger.warning(f"🛡️ [Inline Threat Mitigation] Rust 内核触发断流隔离! 类型: {threat_type}")
                 return True, self._block_result
-            raise e
 
         # ─── 【阶段 2】DeBERTa-v3 语义层句子级精筛路径 ───
         self._buffer += chunk
-        
+
         # 寻找缓冲区内所有已闭合的完整句子
         completed_sentences = self._sentence_delimiter.findall(self._buffer)
         if completed_sentences:
             text_to_check = "".join(completed_sentences)
             # 剪切掉已提取的句子，剩余未闭合的短语留存缓冲区继续积攒
             self._buffer = self._buffer[len(text_to_check):]
-            
+
             if self._ml_classifier and self._ml_classifier.enabled:
                 ml_res = self._ml_classifier.check(text_to_check)
                 if ml_res["blocked"]:
@@ -170,24 +161,18 @@ class RustStreamGuardProxy:
             return True, self._block_result
 
         # 1. 先刷出 Rust 底层状态机残余数据
-        try:
-            self._inner.flush()
-        except OSError as e:
-            err_msg = str(e)
-            if "UnexpectedEof" in err_msg:
+        if self._inner is not None:
+            blocked, threat_type, reason = self._inner.flush()
+            if blocked:
                 self._is_blocked = True
-                threat_type = "unknown"
-                type_match = re.search(r"Type:\s*\[(.*?)\]", err_msg)
-                if type_match: threat_type = type_match.group(1)
                 self._block_result = {
                     "blocked": True,
-                    "threat_type": threat_type,
-                    "reason": "Flush 尾部规则清洗阶段触发隔离",
+                    "threat_type": threat_type or "unknown",
+                    "reason": reason or "Flush 尾部规则清洗阶段触发隔离",
                     "source": "rule_engine",
                     "score": 1.0
                 }
                 return True, self._block_result
-            raise e
 
         # 2. 兜底检查：大模型输出尾部通常不带句号，对缓冲区残存碎片进行最后一次全量语义扫描
         if self._buffer.strip() and self._ml_classifier and self._ml_classifier.enabled:
@@ -199,6 +184,7 @@ class RustStreamGuardProxy:
                 logger.warning(f"🛑 [Stream Threat Mitigation] DeBERTa-v3 尾部兜底扫描触发阻断!")
                 return True, self._block_result
 
+        self._buffer = ""
         return False, None
 
 
@@ -232,7 +218,7 @@ class ContentDetector:
     def detect(self, text: str) -> dict:
         """全量静态检测路径：通过标准串行机制实现算力最优解"""
         details = {}
-        
+
         # 1. 优先调用纯 Rust 内核，规避 GIL 锁阻断低级显性风险
         if self.rule_engine:
             t0 = time.perf_counter()
@@ -260,9 +246,9 @@ class ContentDetector:
 
     def new_stream_guard(self) -> RustStreamGuardProxy:
         """派生流式审核器：注入依赖，开启双层流式纵深防御"""
-        if not self.rule_engine:
+        if not self.rule_engine and not self.ml_classifier:
             raise RuntimeWarning("规则引擎未启用，无法创建流式审核器")
-            
-        raw_guard = self.rule_engine.new_stream_guard()
+
+        raw_guard = self.rule_engine.new_stream_guard() if self.rule_engine else None
         # 正式注入 ml_classifier 句柄，激活流式下的句子边界过滤
         return RustStreamGuardProxy(raw_guard, ml_classifier=self.ml_classifier)

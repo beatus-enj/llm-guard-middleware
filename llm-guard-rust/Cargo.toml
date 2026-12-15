@@ -16,3 +16,5 @@ serde_yaml = "0.9"
 pyo3 = { version = "0.21", features = ["extension-module", "abi3-py37"] }
 log = "0.4"
 unicode-normalization = "0.1"        
+base64 = "0.22"
+ascii85 = "0.2"
